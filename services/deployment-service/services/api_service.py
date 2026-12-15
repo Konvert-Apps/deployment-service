@@ -1,9 +1,11 @@
 import os
 import json
 import uvicorn
-from typing import Optional
-from fastapi import FastAPI, Header, HTTPException, status
-from pydantic import BaseModel
+from typing import Annotated, Literal, Optional
+from fastapi import FastAPI, Header, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from services.onboarding_queue import DuplicateJobError, OnboardingQueue
@@ -17,16 +19,50 @@ logger = get_logger("deployment-service.api")
 
 app = FastAPI(title="Deployment Service Webhook API")
 
+Hashtag = Annotated[str, Field(pattern=r"^#[^\s#]+$")]
+MappingEntry = Annotated[str, Field(min_length=1, pattern=r"\S")]
+
+
 class OnboardRequest(BaseModel):
     brand_id: str
     brand_name: str
-    client_id: str
-    client_secret: str
+    client_id: str = Field(min_length=1)
+    client_secret: str = Field(min_length=1)
     shop_name: str
     code: Optional[str] = None
     brand_url: Optional[str] = None
     website_url: Optional[str] = None
     app_id_mapping: Optional[dict] = None
+    currency: Optional[str] = Field(default=None, pattern=r"^[A-Z]{3}$")
+    cron: Optional[Literal["0,30", "15,45"]] = None
+    rto_tags: Optional[list[Hashtag]] = None
+    intent_db_mapping: Optional[dict[MappingEntry, MappingEntry]] = Field(default=None, max_length=1)
+    rto_assumption_period: Optional[int] = Field(default=None, strict=True, gt=0)
+
+    @field_validator("currency", mode="before")
+    @classmethod
+    def normalize_currency(cls, value):
+        return value.strip().upper() if isinstance(value, str) else value
+
+    @field_validator("intent_db_mapping")
+    @classmethod
+    def validate_mapping_keys(cls, mapping):
+        if mapping is not None and any(
+            key.startswith("$") or "." in key or key in {"__proto__", "constructor", "prototype"}
+            for key in mapping
+        ):
+            raise ValueError("Intent shop names must be valid MongoDB map keys")
+        return mapping
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(_request: Request, exc: RequestValidationError):
+    # FastAPI's default error response may echo the submitted Shopify credentials.
+    detail = [
+        {"loc": error["loc"], "msg": error["msg"], "type": error["type"]}
+        for error in exc.errors()
+    ]
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, content={"detail": detail})
 
 @app.post("/tenant/onboard", status_code=status.HTTP_202_ACCEPTED)
 async def onboard_tenant(
@@ -93,6 +129,10 @@ async def onboard_tenant(
             payload["website_url"] = request.website_url
         if request.app_id_mapping:
             payload["app_id_mapping"] = json.dumps(request.app_id_mapping)
+        payload.update(request.model_dump(
+            include={"currency", "cron", "rto_tags", "intent_db_mapping", "rto_assumption_period"},
+            exclude_none=True,
+        ))
         
         # 5. Enqueue onboarding job
         queue = OnboardingQueue()

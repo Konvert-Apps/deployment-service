@@ -50,7 +50,6 @@ _FAKE_STEPS = {
     "scripts.fetch_shop_currency": ["process_event"],
     "scripts.generate_speed_token": ["process_event"],
     "scripts.create_tenant_record": ["process_event"],
-    "scripts.create_pipelinecreds": ["process_event"],
     "scripts.backfill_data": ["process_main_backfill_event"],
     "scripts.backfill_products_pipeline_data": ["process_event"],
     "scripts.backfill_hourly_products_data": ["process_event"],

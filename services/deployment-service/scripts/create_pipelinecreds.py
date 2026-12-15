@@ -29,6 +29,8 @@ DB_HOST = os.getenv("DB_HOST")
 DB_PORT = os.getenv("DB_PORT", "3306")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 PIPELINE_KEY = os.getenv("PIPELINE_AUTH_HEADER")
+ONBOARDING_FIELDS = ("cron", "rto_tags", "intent_db_mapping", "rto_assumption_period", "client_id", "client_secret")
+SENSITIVE_FIELDS = {"client_id", "client_secret", "db_password", "access_token", "speed_key", "my_sql_url"}
 
 
 def _missing_env_vars() -> list[str]:
@@ -96,7 +98,7 @@ def create_pipelinecreds(payload: dict) -> bool:
         return False
     headers = {"x-pipeline-key": PIPELINE_KEY}
     redacted = {
-        k: ("<redacted>" if k in ("db_password", "access_token", "speed_key", "my_sql_url") and v else v)
+        k: ("<redacted>" if k in SENSITIVE_FIELDS and v else v)
         for k, v in payload.items()
     }
     print(f"DEBUG create_pipelinecreds payload to {CREATE_PIPELINECREDS_API}:\n{json.dumps(redacted, indent=2)}")
@@ -113,7 +115,13 @@ def create_pipelinecreds(payload: dict) -> bool:
 
 
 def process_event(data: dict) -> bool:
-    pipeline_payload = data.get("pipelinecreds_payload") or _build_payload(data)
+    pipeline_payload = dict(data.get("pipelinecreds_payload") or _build_payload(data))
+    for field in ONBOARDING_FIELDS:
+        if data.get(field) is not None:
+            pipeline_payload[field] = data[field]
+    currency = data.get("currency") or data.get("shop_currency")
+    if currency:
+        pipeline_payload["currency"] = currency
     now_iso = _utc_now_iso()
     pipeline_payload.setdefault("created_at", now_iso)
     pipeline_payload["updated_at"] = now_iso

@@ -28,6 +28,11 @@ Both routes require the header `x-pipeline-key: $PIPELINE_AUTH_HEADER`.
   `reasons` field says which. `503` if that existence check can't reach MySQL/Mongo.
   Body: `brand_id`, `brand_name`, `client_id`, `client_secret`, `shop_name` (required);
   `code`, `brand_url`, `website_url`, `app_id_mapping` (optional).
+  The Tenant Setup form also sends `currency` (a three-letter currency code), `cron` (`"0,30"` or `"15,45"`),
+  `rto_tags` (an array of hashtags), `intent_db_mapping` (an object with at most one shop-to-database pair),
+  and `rto_assumption_period` (a positive integer in days). The worker stores these values and the
+  encrypted Shopify app credentials in `pipelinecreds`. Older requests may omit the five new fields.
+  When `currency` is omitted, the worker stores the currency read from Shopify.
 - `DELETE /tenant/{brand_id}` → `200`. Runs **synchronously in the API process** (not queued).
 
 ## Data flow map
