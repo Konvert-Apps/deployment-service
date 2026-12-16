@@ -34,13 +34,13 @@ def arch_db(client):
 
 
 def latest_read_replica(tenants_collection) -> Optional[str]:
-    """rds_proxy_endpoint of the most recently added tenant that has one.
+    """rds_proxy_endpoint of the most recently added active tenant that has one.
 
     "Most recently added" is by _id (ObjectIds are time-ordered), mirroring step 2,
     which copies its schema from the newest master.brands row.
     """
     doc = tenants_collection.find_one(
-        {"rds_proxy_endpoint": {"$nin": [None, ""]}},
+        {"rds_proxy_endpoint": {"$nin": [None, ""]}, "is_active": {"$in": [True, 1]}},
         {"rds_proxy_endpoint": 1},
         sort=[("_id", -1)],
     )
@@ -49,10 +49,10 @@ def latest_read_replica(tenants_collection) -> Optional[str]:
 
 
 def resolve_read_replica() -> str:
-    """Read replica for a new tenant: copied from the latest tenant in arch-auth.tenants.
+    """Read replica for a new tenant: copied from the latest active tenant in arch-auth.tenants.
 
-    Falls back to the READ_REPLICA env var only when no tenant has one yet (first
-    onboarding). Raises if neither source yields a value, or if Mongo is unreachable.
+    Falls back to the READ_REPLICA env var only when no active tenant has one (such as
+    the first onboarding). Raises if neither source yields a value, or if Mongo is unreachable.
     """
     with mongo_client("ARCH_DB_URI") as client:
         if client is None:
@@ -63,4 +63,4 @@ def resolve_read_replica() -> str:
     fallback = (os.getenv("READ_REPLICA") or "").strip()
     if fallback:
         return fallback
-    raise RuntimeError("No tenant has an rds_proxy_endpoint and READ_REPLICA is not set")
+    raise RuntimeError("No active tenant has an rds_proxy_endpoint and READ_REPLICA is not set")

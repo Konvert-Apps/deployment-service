@@ -75,7 +75,7 @@ Both routes require the header `x-pipeline-key: $PIPELINE_AUTH_HEADER`.
    ├─ 3  generate_speed_token.py      POST GET_SPEED_TOKEN_API → speed_key (stored encrypted)
    │                                  + upsert website_url into Mongo pagespeed_brands.brands
    ├─ 4  create_tenant_record.py      POST CREATE_TENANT_API  (→ Mongo arch-auth.tenants)
-   │                                  rds_proxy_endpoint copied from the newest tenant
+   │                                  rds_proxy_endpoint copied from the newest active tenant
    │                                  app_id_mapping derived from Shopify GraphQL if absent
    ├─ 5  create_pipelinecreds.py      POST CREATE_PIPELINECREDS_API (→ arch-auth.pipelinecreds)
    │                                  ── steps 4/5 are what make the tenant discoverable ──
@@ -245,8 +245,8 @@ and deletion need CREATE/DROP DATABASE rights; they fall back to `DB_*` if unset
 `TEMPLATE_DB` pins the schema source for step 2 (default: newest `master.brands` row).
 
 **Read replica:** step 4 copies `rds_proxy_endpoint` from the most recently added tenant in
-`arch-auth.tenants` (same idea as step 2's schema source). `READ_REPLICA` is only a fallback for
-the very first tenant.
+`arch-auth.tenants` whose `is_active` is `true` or `1`. `READ_REPLICA` is only a fallback for when
+no active tenant has one (such as the very first tenant).
 
 **Mongo:** `ARCH_DB_URI` should include the database name (e.g. `.../arch-auth?...`); if it
 doesn't, `arch-auth` is used.

@@ -14,23 +14,38 @@ class FakeTenants:
     def find_one(self, flt, projection=None, sort=None):
         assert sort == [("_id", -1)]
         excluded = flt["rds_proxy_endpoint"]["$nin"]
+        active = flt["is_active"]["$in"]
         for doc in reversed(self.docs):
-            if doc.get("rds_proxy_endpoint") not in excluded:
+            if doc.get("rds_proxy_endpoint") not in excluded and doc.get("is_active") in active:
                 return doc
         return None
 
 
 def test_picks_latest_tenant_endpoint():
     tenants = FakeTenants([
-        {"rds_proxy_endpoint": "old-replica"},
-        {"rds_proxy_endpoint": "new-replica"},
+        {"rds_proxy_endpoint": "old-replica", "is_active": True},
+        {"rds_proxy_endpoint": "new-replica", "is_active": True},
     ])
     assert mongo_utils.latest_read_replica(tenants) == "new-replica"
 
 
 def test_skips_tenants_without_endpoint():
-    tenants = FakeTenants([{"rds_proxy_endpoint": "replica-a"}, {"rds_proxy_endpoint": ""}, {"rds_proxy_endpoint": None}])
+    tenants = FakeTenants([
+        {"rds_proxy_endpoint": "replica-a", "is_active": True},
+        {"rds_proxy_endpoint": "", "is_active": True},
+        {"rds_proxy_endpoint": None, "is_active": True},
+    ])
     assert mongo_utils.latest_read_replica(tenants) == "replica-a"
+
+
+def test_skips_inactive_tenants_and_accepts_1_as_active():
+    tenants = FakeTenants([
+        {"rds_proxy_endpoint": "active-as-1", "is_active": 1},
+        {"rds_proxy_endpoint": "inactive", "is_active": False},
+        {"rds_proxy_endpoint": "inactive-as-0", "is_active": 0},
+        {"rds_proxy_endpoint": "no-flag"},
+    ])
+    assert mongo_utils.latest_read_replica(tenants) == "active-as-1"
 
 
 def _patch_tenants(monkeypatch, docs):
@@ -42,7 +57,7 @@ def _patch_tenants(monkeypatch, docs):
 
 
 def test_resolve_prefers_latest_tenant_over_env(monkeypatch):
-    _patch_tenants(monkeypatch, [{"rds_proxy_endpoint": "from-tenant"}])
+    _patch_tenants(monkeypatch, [{"rds_proxy_endpoint": "from-tenant", "is_active": True}])
     monkeypatch.setenv("READ_REPLICA", "from-env")
     assert mongo_utils.resolve_read_replica() == "from-tenant"
 
