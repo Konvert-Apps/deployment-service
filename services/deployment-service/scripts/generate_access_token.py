@@ -4,6 +4,7 @@ Standalone Shopify OAuth Access Token Generator
 Handles the OAuth authorization flow and returns the access_token.
 """
 
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -111,7 +112,10 @@ def generate_access_token(shop_name: str, client_id: str, client_secret: str, co
             logger.error(f"❌ Token exchange failed: {resp.status_code}")
             return None
 
-        return _token_bundle(resp.json(), requested_at)
+        token_data = resp.json()
+        # TEMPORARY DEBUG: prints live secrets (access and refresh tokens). Remove after use.
+        logger.info(f"TEMP DEBUG token response: {json.dumps(token_data)}")
+        return _token_bundle(token_data, requested_at)
 
     except Exception as e:
         logger.error(f"❌ Token exchange request failed: {type(e).__name__}")
