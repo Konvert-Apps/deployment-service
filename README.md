@@ -116,6 +116,63 @@ A failed job undoes everything it created, so it can simply be re-submitted.
 Not undone: QStash alerts already published during steps 6–9, and the speed key / Shopify
 token are not revoked at their source APIs; they are just no longer stored anywhere.
 
+## Shopify access tokens
+
+New tenants are onboarded with **expiring offline tokens** (`expiring=1`). Tenants onboarded
+earlier keep their permanent tokens, which are never migrated, refreshed or rewritten.
+
+| `pipelinecreds` field | Legacy tenant | New tenant |
+|---|---|---|
+| `access_token` | permanent | encrypted, ~1 hour |
+| `refresh_token` | absent | encrypted (Node `iv:ct` format), rotated on every refresh |
+| `access_token_expires_at`, `refresh_token_expires_at` | absent | UTC, from Shopify's response |
+
+A stored `refresh_token` is the only thing that marks a credential as refreshable.
+
+`services/shopify_token_manager.py` → `get_valid_access_token(brand_id, stale_token=None)`:
+legacy tokens are returned as stored; expiring ones are refreshed when within
+`SHOPIFY_TOKEN_REFRESH_BUFFER_SECONDS` (default 300) of expiry, or after a 401. Refreshes take a
+Redis lock per installation (`shopify-token-refresh:{shop}:{hash}`), re-read the credential under
+it, and write both new tokens in one conditional update. Steps 6–8 resolve the token on every
+request. There is no polling worker.
+
+Errors are logged as `event=<code>` and never contain tokens:
+
+- `ACCESS_TOKEN_REFRESH_FAILED` — transient or configuration problem; may succeed later.
+- `REFRESH_TOKEN_EXPIRED_REAUTH_REQUIRED` — the merchant must reauthorize. Stored credentials are
+  left as they are.
+
+**Deploy order:** tenant-router first (it must accept and hide the new fields), then this
+service. Onboarding reads the credential back after step 5 and fails if the fields are missing.
+
+**Do not** enable "Admin API token expiry" in the Shopify Dev Dashboard for an existing tenant's
+app: it rejects that tenant's permanent token.
+
+### Internal token endpoint (for the pipelines)
+
+`POST /internal/shopify/token` on the API service gives other services a usable token.
+Only this service refreshes; callers never see refresh tokens or client credentials.
+
+- Header: `x-token-service-key`, matching `SHOPIFY_TOKEN_SERVICE_KEY`. Unset means every call gets 503.
+- Body: `{"brand_id": 3, "stale_token": "<token Shopify rejected>"}` (`stale_token` optional).
+- Success: `200 {"access_token": "..."}`, `Cache-Control: no-store`.
+- Errors, as `{"error": CODE}`: 401 `UNAUTHORIZED`, 404 `CREDENTIAL_NOT_FOUND`,
+  409 `REFRESH_TOKEN_EXPIRED_REAUTH_REQUIRED`, 503 `ACCESS_TOKEN_REFRESH_FAILED`.
+  A malformed body gets FastAPI's 422.
+
+Containers reach it on port 8001; Compose publishes it on the host as 8002, which must stay firewalled. The API service joins `pipeline-net` as well as `shared-net`
+(`docker network create pipeline-net` once per host).
+
+**Callers** (AWS, products, sessions, UTM and inventory pipelines, marketplace scraper) set
+`SHOPIFY_TOKEN_SERVICE_URL` (for example `http://deployment-service:8001`) and
+`SHOPIFY_TOKEN_SERVICE_KEY`. On a Shopify 401 they ask for a token and resend once. The changelog
+worker goes through tenant-router's credential endpoint, so tenant-router needs the two variables
+instead. Without them a 401 fails the step; legacy permanent tokens work as before.
+
+Not covered: manual backfill scripts with their own credential loaders, the unused `aws_pipeline.py`,
+reference copies, and jobs running outside the Docker host (such as GitHub-hosted runners).
+`tenants.access_token` still holds only the initial token.
+
 ### Where each backfill step gets its config
 
 Step 6 reads credentials **straight from the in-flight payload** (`pipelinecreds_payload` /
@@ -174,8 +231,12 @@ All via environment (`.env` at repo root, loaded by `python-dotenv`).
 `DB_USER`, `MASTER_DB`, `API_VERSION`, `GET_BRANDS_API`, `CREATE_TENANT_API`,
 `CREATE_PIPELINECREDS_API`, `GET_SPEED_TOKEN_API`, `ARCH_DB_URI`, `SPEED_DB_URI`.
 
+**Required for expiring tokens:** `SHOPIFY_TOKEN_SERVICE_KEY` (its own secret, not
+`PIPELINE_AUTH_HEADER`; shared only with the services listed under "Internal token endpoint").
+
 **Tuning:** `PORT` (default 8000; compose sets 8001), `PARALLEL_WORKERS` (default 1), `NUM_OF_RETRIES` (default 0),
 `ACTIVE_LOCK_TTL` (per-brand job lock expiry, seconds, default 21600),
+`SHOPIFY_TOKEN_REFRESH_BUFFER_SECONDS` (300),
 `PRODUCTS_PIPELINE_DATE_RANGE` (7), `BACKFILL_CONCURRENCY` (5), `BATCH_SIZE` (1000),
 `SHOPIFYQL_TIMEZONE` (Asia/Kolkata), `LOGS_URL` (single URL or JSON array).
 

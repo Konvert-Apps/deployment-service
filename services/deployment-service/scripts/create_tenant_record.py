@@ -93,7 +93,7 @@ def create_tenant_record(payload: dict) -> bool:
     if 200 <= response.status_code < 300:
         return True
     print(
-        f"Tenant API failed ({response.status_code}): {response.text[:500]} | "
+        f"Tenant API failed ({response.status_code}) | "
         f"payload={json.dumps(_redact_payload(payload), ensure_ascii=True)}"
     )
     return False

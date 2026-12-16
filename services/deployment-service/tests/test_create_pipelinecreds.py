@@ -50,3 +50,26 @@ def test_older_jobs_store_shopify_currency(monkeypatch):
     assert credentials.process_event(job)
     assert posted[0]["currency"] == "INR"
     assert "cron" not in posted[0]
+
+
+def test_refresh_token_is_sent_but_never_logged(monkeypatch, capsys):
+    monkeypatch.setattr(credentials, "_missing_env_vars", lambda: [])
+    posted = []
+
+    def post(_url, *, json, **_kwargs):
+        posted.append(json)
+        return SimpleNamespace(status_code=500, text="echo shprt_secret")
+
+    monkeypatch.setattr(credentials.requests, "post", post)
+    job = {"pipelinecreds_payload": {
+        "brand_id": "7", "brand_name": "AJMAL", "shop_name": "ajmal",
+        "access_token": "shpat_secret", "refresh_token": "shprt_secret",
+        "access_token_expires_at": "2026-12-16T13:00:00.000Z",
+        "refresh_token_expires_at": "2027-03-16T12:00:00.000Z",
+    }}
+
+    assert not credentials.process_event(job)
+    assert posted[0]["refresh_token"] == "shprt_secret"
+    assert posted[0]["refresh_token_expires_at"] == "2027-03-16T12:00:00.000Z"
+    logs = capsys.readouterr().out
+    assert "shprt_secret" not in logs and "shpat_secret" not in logs

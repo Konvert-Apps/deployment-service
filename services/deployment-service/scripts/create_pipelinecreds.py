@@ -30,7 +30,9 @@ DB_PORT = os.getenv("DB_PORT", "3306")
 DB_PASSWORD = os.getenv("DB_PASSWORD")
 PIPELINE_KEY = os.getenv("PIPELINE_AUTH_HEADER")
 ONBOARDING_FIELDS = ("cron", "rto_tags", "intent_db_mapping", "rto_assumption_period", "client_id", "client_secret")
-SENSITIVE_FIELDS = {"client_id", "client_secret", "db_password", "access_token", "speed_key", "my_sql_url"}
+SENSITIVE_FIELDS = {
+    "client_id", "client_secret", "db_password", "access_token", "refresh_token", "speed_key", "my_sql_url",
+}
 
 
 def _missing_env_vars() -> list[str]:
@@ -110,7 +112,8 @@ def create_pipelinecreds(payload: dict) -> bool:
     )
     if 200 <= response.status_code < 300:
         return True
-    print(f"PipelineCreds API failed ({response.status_code}): {response.text[:500]}")
+    # The response body can echo submitted credentials; log the status only.
+    print(f"PipelineCreds API failed ({response.status_code})")
     return False
 
 

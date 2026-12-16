@@ -23,6 +23,19 @@ from shared.utils.logger import get_logger
 
 logger = get_logger("deployment-service.shop-metadata")
 
+NON_EXPIRING_TOKEN_MESSAGE = "Non-expiring access tokens are no longer accepted"
+
+
+class NonExpiringTokenError(Exception):
+    """Shopify refused the token type. Retrying the same token cannot succeed."""
+
+    retryable = False
+
+    def __init__(self):
+        super().__init__(
+            "Shopify rejected a non-expiring access token; the OAuth exchange must issue an expiring one"
+        )
+
 
 def fetch_shop_metadata(shop_name: str, access_token: str, api_version: str) -> dict | None:
     if not shop_name or not access_token or not api_version:
@@ -36,6 +49,8 @@ def fetch_shop_metadata(shop_name: str, access_token: str, api_version: str) -> 
             headers={"X-Shopify-Access-Token": access_token},
             timeout=30,
         )
+        if resp.status_code == 403 and NON_EXPIRING_TOKEN_MESSAGE in resp.text:
+            raise NonExpiringTokenError()
         if resp.status_code != 200:
             logger.error(f"Shop metadata fetch failed: {resp.status_code} {resp.text[:500]}")
             return None
@@ -52,6 +67,8 @@ def fetch_shop_metadata(shop_name: str, access_token: str, api_version: str) -> 
             "shop_currency": currency,
             "store_timezone": timezone,
         }
+    except NonExpiringTokenError:
+        raise
     except Exception as exc:
         logger.error(f"Shop metadata fetch request failed: {exc}")
         return None

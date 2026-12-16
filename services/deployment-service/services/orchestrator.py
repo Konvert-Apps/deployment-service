@@ -9,6 +9,7 @@ import requests
 from shared.utils.logger import get_logger
 from services.alerts import AlertDispatcher, AlertEvent
 from services.rollback import RollbackLog
+from services.shopify_token_manager import default_manager
 from services.workflow import (
     STATE_INITIATED,
     STATE_ACCESS_TOKEN_GENERATED,
@@ -23,7 +24,7 @@ from services.workflow import (
     STATE_DATA_BACKFILL_COMPLETED,
     STATE_TENANT_ADDED,
     ensure_workflow_payloads,
-    set_access_token,
+    set_token_bundle,
     set_shop_currency,
     set_store_timezone,
     set_speed_key,
@@ -142,6 +143,8 @@ def _run_with_retries(
             msg = f"{log_prefix}{step_label} raised error on attempt {attempt}/{attempts}: {exc}"
             logger.exception(msg)
             _send_external_log(brand_id, brand_name, msg)
+            if getattr(exc, "retryable", True) is False:
+                raise StepFailed(str(exc)) from None
 
         if attempt < attempts:
             retry_msg = f"{log_prefix}Retrying {step_label} (next attempt {attempt + 1}/{attempts})"
@@ -175,10 +178,10 @@ class Step:
 
 
 def _run_access_token(data: dict, retry: Retry) -> dict:
-    access_token = retry(lambda: process_access_token(data), "Step 1 access token generation")
-    if not access_token:
+    bundle = retry(lambda: process_access_token(data), "Step 1 access token generation")
+    if not bundle:
         raise StepFailed("Access token generation failed")
-    data = set_access_token(data, access_token)
+    data = set_token_bundle(data, bundle)
 
     shop_metadata = retry(lambda: process_shop_metadata(data), "Step 1 shop metadata fetch")
     if not shop_metadata:
@@ -241,9 +244,20 @@ def _undo_tenant_record(data: dict) -> List[dict]:
     return [{"action": "delete_tenant_doc", "brand_id": data.get("brand_id"), "db": data["tenant_payload"]["database"]}]
 
 
+def verify_persisted_credential(data: dict) -> None:
+    """Read pipelinecreds back from Mongo (never the API, which hides refresh_token)."""
+    default_manager().verify_persisted(
+        data.get("brand_id"), data["pipelinecreds_payload"]["refresh_token"]
+    )
+
+
 def _run_pipelinecreds(data: dict, retry: Retry) -> dict:
     if not retry(lambda: process_pipelinecreds(data), "Step 5 pipeline credentials creation"):
         raise StepFailed("Pipeline credentials creation failed")
+    try:
+        verify_persisted_credential(data)
+    except Exception as exc:
+        raise StepFailed(f"Pipeline credentials were not stored correctly: {exc}") from None
     return data
 
 

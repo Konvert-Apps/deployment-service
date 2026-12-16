@@ -16,6 +16,13 @@ JOB = {
     "website_url": "https://acme.example",
 }
 
+BUNDLE = {
+    "access_token": "tok",
+    "refresh_token": "refresh-tok",
+    "access_token_expires_at": "2026-12-16T13:00:00.000Z",
+    "refresh_token_expires_at": "2027-03-16T12:00:00.000Z",
+}
+
 # Undo actions each step records, in recording order.
 EXPECTED_BY_STEP = {
     2: ["drop_database", "delete_master_brand"],
@@ -52,7 +59,8 @@ def env(monkeypatch):
             return value
         return fn
 
-    monkeypatch.setattr(orch, "process_access_token", ok("tok"))
+    monkeypatch.setattr(orch, "process_access_token", ok(dict(BUNDLE)))
+    monkeypatch.setattr(orch, "verify_persisted_credential", lambda data: None)
     monkeypatch.setattr(orch, "process_shop_metadata", ok({"shop_currency": "INR", "store_timezone": "Asia/Kolkata"}))
     monkeypatch.setattr(orch, "process_clone_db", ok(True))
     monkeypatch.setattr(orch, "process_speed_token", ok("speed"))
@@ -202,3 +210,38 @@ def test_rollback_actions_target_this_brand(env):
             assert action["db"] == "ACME"
         if "brand_id" in action:
             assert action["brand_id"] == "7"
+
+
+def test_token_bundle_reaches_pipelinecreds_only(env, capsys):
+    seen = {}
+    env.monkeypatch.setattr(orch, "process_pipelinecreds", lambda data: seen.update(data) or True)
+    assert orch.run_pipeline(dict(JOB)) is True
+    creds, tenant = seen["pipelinecreds_payload"], seen["tenant_payload"]
+    assert {key: creds[key] for key in BUNDLE} == BUNDLE
+    assert tenant["access_token"] == "tok" and "refresh_token" not in tenant
+    assert "refresh-tok" not in capsys.readouterr().out
+
+
+def test_unverified_credential_fails_and_rolls_back(env):
+    def not_stored(data):
+        raise RuntimeError("refresh_token was not stored")
+
+    env.monkeypatch.setattr(orch, "verify_persisted_credential", not_stored)
+    assert orch.run_pipeline(dict(JOB)) is False
+    assert env.executors.calls == _expected_rollback(5)
+
+
+def test_non_retryable_error_is_not_retried(env):
+    env.monkeypatch.setenv("NUM_OF_RETRIES", "3")
+    attempts = []
+
+    class Refused(Exception):
+        retryable = False
+
+    def metadata(data):
+        attempts.append(1)
+        raise Refused("non-expiring token")
+
+    env.monkeypatch.setattr(orch, "process_shop_metadata", metadata)
+    assert orch.run_pipeline(dict(JOB)) is False
+    assert len(attempts) == 1

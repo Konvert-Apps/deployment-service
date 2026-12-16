@@ -6,6 +6,8 @@ Handles the OAuth authorization flow and returns the access_token.
 
 import os
 import sys
+from datetime import datetime, timedelta, timezone
+
 import requests
 from urllib.parse import urlparse, parse_qs
 
@@ -49,14 +51,16 @@ def decrypt_value(encrypted_val: str) -> str:
 # ---------------------------
 # Shopify OAuth Flow
 # ---------------------------
-def generate_access_token(shop_name: str, client_id: str, client_secret: str, code: str = None) -> str | None:
+def generate_access_token(shop_name: str, client_id: str, client_secret: str, code: str = None) -> dict | None:
     """
-    Performs the Shopify OAuth flow:
+    Performs the Shopify OAuth flow for an EXPIRING offline token:
     1. GET authorize → extract 'code' from redirect URL (Skipped if code provided)
-    2. POST access_token with code → get access_token
+    2. POST access_token with code and expiring=1 → get the token bundle
+
+    Never log the authorize/redirect URLs, the code, or the token response.
     """
     if code:
-        logger.info(f"⏩ Code provided in payload: {code[:8]}... skipping Step 1 authorization.")
+        logger.info("⏩ Code provided in payload; skipping authorization request.")
     else:
         # Step 1: Authorize - GET request (allow_redirects=False to capture redirect URL)
         authorize_url = (
@@ -64,7 +68,7 @@ def generate_access_token(shop_name: str, client_id: str, client_secret: str, co
             f"?client_id={client_id}"
             f"&redirect_uri={REDIRECT_URI}"
         )
-        logger.info(f"🔗 Step 1 - Authorizing: {authorize_url}")
+        logger.info(f"🔗 Step 1 - Authorizing shop {shop_name}")
 
         try:
             resp = requests.get(authorize_url, allow_redirects=False, timeout=30)
@@ -74,8 +78,6 @@ def generate_access_token(shop_name: str, client_id: str, client_secret: str, co
                 logger.error(f"❌ No redirect URL found. Status: {resp.status_code}")
                 return None
 
-            logger.info(f"🔀 Redirect URL: {redirect_url}")
-
             parsed = urlparse(redirect_url)
             params = parse_qs(parsed.query)
             code = params.get("code", [None])[0]
@@ -84,46 +86,61 @@ def generate_access_token(shop_name: str, client_id: str, client_secret: str, co
                 logger.error("❌ 'code' param not found in redirect URL")
                 return None
 
-            logger.info(f"✅ Authorization code received: {code[:8]}...")
+            logger.info("✅ Authorization code received")
 
         except Exception as e:
-            logger.error(f"❌ Authorization request failed: {e}")
+            logger.error(f"❌ Authorization request failed: {type(e).__name__}")
             return None
 
-    # Step 2: Exchange code for access_token
+    # Step 2: Exchange code for tokens
     token_url = f"https://{shop_name}.myshopify.com/admin/oauth/access_token"
-    logger.info(f"🔄 Step 2 - Exchanging code for token: {token_url}")
+    logger.info(f"🔄 Step 2 - Exchanging code for an expiring offline token for {shop_name}")
 
     payload = {
         "client_id": client_id,
         "client_secret": client_secret,
         "code": code,
+        "expiring": 1,
     }
 
     try:
+        requested_at = datetime.now(timezone.utc)
         resp = requests.post(token_url, json=payload, timeout=30)
-        
-        if resp.status_code == 200:
-            token_data = resp.json()
-            access_token = token_data.get("access_token")
-            if access_token:
-                logger.info("✅ Access token generated successfully")
-                return access_token
-            else:
-                logger.error(f"❌ 'access_token' not in response: {token_data}")
-                return None
-        else:
+
+        if resp.status_code != 200:
             logger.error(f"❌ Token exchange failed: {resp.status_code}")
-            logger.error(f"   Response: {resp.text[:500]}")
             return None
 
+        return _token_bundle(resp.json(), requested_at)
+
     except Exception as e:
-        logger.error(f"❌ Token exchange request failed: {e}")
+        logger.error(f"❌ Token exchange request failed: {type(e).__name__}")
         return None
 
 
-def process_event(data: dict) -> str | None:
-    logger.info(f"DEBUG process_event data keys: {list(data.keys())} | code is: {data.get('code')}")
+def _token_bundle(token_data: dict, requested_at: datetime) -> dict | None:
+    required = ("access_token", "refresh_token", "expires_in", "refresh_token_expires_in")
+    missing = [key for key in required if not token_data.get(key)]
+    if missing:
+        # Without these it is not an expiring token; do not onboard with it.
+        logger.error(f"❌ Token response is missing: {', '.join(missing)}")
+        return None
+
+    def expires_at(seconds) -> str:
+        moment = requested_at + timedelta(seconds=int(seconds))
+        return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+    logger.info("✅ Expiring access token generated successfully")
+    return {
+        "access_token": token_data["access_token"],
+        "refresh_token": token_data["refresh_token"],
+        "access_token_expires_at": expires_at(token_data["expires_in"]),
+        "refresh_token_expires_at": expires_at(token_data["refresh_token_expires_in"]),
+        "scope": token_data.get("scope", ""),
+    }
+
+
+def process_event(data: dict) -> dict | None:
     shop_name = data.get("shop_name")
     encrypted_client_id = data.get("client_id")
     encrypted_client_secret = data.get("client_secret")

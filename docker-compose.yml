@@ -15,6 +15,8 @@ services:
       - PORT=8001
     networks:
       - shared-net
+      # The pipelines call /internal/shopify/token over this network.
+      - pipeline-net
   deployment-worker:
     build:
       context: .
@@ -31,4 +33,7 @@ services:
 
 networks:
   shared-net:
+    external: true
+  # Created outside compose: docker network create pipeline-net
+  pipeline-net:
     external: true

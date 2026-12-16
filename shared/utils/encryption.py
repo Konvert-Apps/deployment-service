@@ -76,3 +76,40 @@ def decrypt(encrypted_text: str) -> str:
         padded_data = decryptor.update(ciphertext) + decryptor.finalize()
         unpadder = padding.PKCS7(128).unpadder()
         return (unpadder.update(padded_data) + unpadder.finalize()).decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Node-compatible format ("iv_b64:ciphertext_b64", PASSWORD_AES_KEY NUL-padded to
+# 32 bytes), as written and read by tenant-router's pipelineCreds model. Use it for
+# any pipelinecreds value the Node side must be able to decrypt.
+# ---------------------------------------------------------------------------
+
+def _get_node_key() -> bytes:
+    password = os.getenv("PASSWORD_AES_KEY")
+    if not password:
+        raise ValueError("PASSWORD_AES_KEY environment variable is not set")
+    return password.encode("utf-8").ljust(32, b"\0")[:32]
+
+
+def encrypt_node(text: str) -> str:
+    if not text:
+        return ""
+    iv = os.urandom(16)
+    padder = padding.PKCS7(128).padder()
+    padded = padder.update(text.encode("utf-8")) + padder.finalize()
+    encryptor = Cipher(algorithms.AES(_get_node_key()), modes.CBC(iv), backend=default_backend()).encryptor()
+    ciphertext = encryptor.update(padded) + encryptor.finalize()
+    return base64.b64encode(iv).decode("ascii") + ":" + base64.b64encode(ciphertext).decode("ascii")
+
+
+def decrypt_node(encrypted_text: str) -> str:
+    """Decrypt an "iv:ciphertext" value. Unlike decrypt(), there is no key fallback."""
+    if not encrypted_text or ":" not in encrypted_text:
+        raise ValueError("Not a Node-format encrypted value")
+    iv_b64, ciphertext_b64 = encrypted_text.split(":", 1)
+    decryptor = Cipher(
+        algorithms.AES(_get_node_key()), modes.CBC(base64.b64decode(iv_b64)), backend=default_backend()
+    ).decryptor()
+    padded = decryptor.update(base64.b64decode(ciphertext_b64)) + decryptor.finalize()
+    unpadder = padding.PKCS7(128).unpadder()
+    return (unpadder.update(padded) + unpadder.finalize()).decode("utf-8")

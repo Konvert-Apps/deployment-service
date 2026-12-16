@@ -90,11 +90,19 @@ def ensure_workflow_payloads(event: dict) -> dict:
     return data
 
 
-def set_access_token(data: dict, access_token: str) -> dict:
+def set_token_bundle(data: dict, bundle: dict) -> dict:
+    """Carry an expiring token bundle through the job.
+
+    The refresh token and expiry times go only into pipelinecreds, the durable
+    credential store. The tenant record keeps just the access token it requires.
+    """
     updated = ensure_workflow_payloads(data)
+    access_token = bundle["access_token"]
     updated["access_token"] = access_token
     updated["tenant_payload"]["access_token"] = access_token
     updated["pipelinecreds_payload"]["access_token"] = access_token
+    for key in ("refresh_token", "access_token_expires_at", "refresh_token_expires_at"):
+        updated["pipelinecreds_payload"][key] = bundle[key]
     return updated
 
 

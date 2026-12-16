@@ -1,3 +1,4 @@
+import hmac
 import os
 import json
 import uvicorn
@@ -9,6 +10,13 @@ from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from services.onboarding_queue import DuplicateJobError, OnboardingQueue
+from services.shopify_token_manager import (
+    ACCESS_TOKEN_REFRESH_FAILED,
+    CREDENTIAL_NOT_FOUND,
+    REFRESH_TOKEN_EXPIRED_REAUTH_REQUIRED,
+    ShopifyTokenError,
+    default_manager,
+)
 from shared.utils.encryption import encrypt
 from shared.utils.logger import get_logger
 from scripts.delete_tenant_logic import delete_tenant_logic
@@ -184,6 +192,54 @@ async def delete_tenant_endpoint(
     except Exception as e:
         logger.exception(f"Internal error during deletion of tenant {brand_id}")
         raise HTTPException(status_code=500, detail=str(e))
+
+class ShopifyTokenRequest(BaseModel):
+    brand_id: int
+    # The token Shopify just rejected with 401, if any.
+    stale_token: Optional[str] = None
+
+
+TOKEN_ERROR_STATUS = {
+    CREDENTIAL_NOT_FOUND: status.HTTP_404_NOT_FOUND,
+    REFRESH_TOKEN_EXPIRED_REAUTH_REQUIRED: status.HTTP_409_CONFLICT,
+    ACCESS_TOKEN_REFRESH_FAILED: status.HTTP_503_SERVICE_UNAVAILABLE,
+}
+
+
+def _token_response(status_code: int, content: dict) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content=content, headers={"Cache-Control": "no-store"})
+
+
+# Internal, service-to-service only. A plain `def` because the token manager blocks (Mongo, Redis,
+# Shopify); FastAPI runs it in its thread pool.
+@app.post("/internal/shopify/token")
+def shopify_token_endpoint(
+    payload: ShopifyTokenRequest,
+    x_token_service_key: str = Header(None, alias="x-token-service-key"),
+):
+    # A dedicated key: PIPELINE_AUTH_HEADER can also onboard and delete tenants.
+    required_key = os.getenv("SHOPIFY_TOKEN_SERVICE_KEY")
+    if not required_key:
+        logger.error("SHOPIFY_TOKEN_SERVICE_KEY is not set; the token endpoint is disabled")
+        return _token_response(status.HTTP_503_SERVICE_UNAVAILABLE, {"error": ACCESS_TOKEN_REFRESH_FAILED})
+    if not x_token_service_key or not hmac.compare_digest(
+        x_token_service_key.encode("utf-8"), required_key.encode("utf-8")
+    ):
+        return _token_response(status.HTTP_401_UNAUTHORIZED, {"error": "UNAUTHORIZED"})
+
+    try:
+        access_token = default_manager().get_valid_access_token(payload.brand_id, stale_token=payload.stale_token)
+    except ShopifyTokenError as exc:
+        return _token_response(
+            TOKEN_ERROR_STATUS.get(exc.code, status.HTTP_503_SERVICE_UNAVAILABLE), {"error": exc.code}
+        )
+    except Exception as exc:
+        logger.error(f"Token request failed for brand_id={payload.brand_id}: {type(exc).__name__}")
+        return _token_response(status.HTTP_503_SERVICE_UNAVAILABLE, {"error": ACCESS_TOKEN_REFRESH_FAILED})
+    if not access_token:
+        return _token_response(status.HTTP_404_NOT_FOUND, {"error": CREDENTIAL_NOT_FOUND})
+    return _token_response(status.HTTP_200_OK, {"access_token": access_token})
+
 
 def run() -> None:
     """Run the FastAPI application via uvicorn."""

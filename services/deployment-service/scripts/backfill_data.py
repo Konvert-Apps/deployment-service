@@ -68,6 +68,8 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.backends import default_backend
 import requests
 
+from services.shopify_token_manager import TokenProvider, resolve_token, send_with_token
+
 # --- NEW: QStash (for alerts producer) ---
 try:
     from qstash import QStash
@@ -92,6 +94,9 @@ if TEST_MODE:
     logger.info("⚠️ TEST_MODE enabled: QStash and DB SSL will be DISABLED, loading config from local env.")
 
 brand_tag_to_index_map: Dict[str, int] = {}
+# Onboarding registers a TokenProvider here: the run can outlive an expiring token, so the
+# token is resolved per request instead of being read once from ACCESS_TOKEN_<idx>.
+_token_providers: Dict[int, TokenProvider] = {}
 brand_id_from_config: Dict[int, int] = {}  # brand_index -> brand_id from pipelinecreds MongoDB
 db_connection_pools: Dict[int, pooling.MySQLConnectionPool] = {}
 sqlalchemy_engines: Dict[int, Any] = {}
@@ -558,8 +563,7 @@ def initialize_brand_configs(target_brand_id: Optional[str] = None, target_brand
             return f"{s[:length]}..."
 
         logger.info(f"🔑 Config for {brand_name} ({'LOCAL' if TEST_MODE else 'API'}): "
-                    f"host={_trunc(db_host, 12)}, user={_trunc(db_user)}, pass={_trunc(db_password)}, "
-                    f"db={db_name}, token={_trunc(access_token, 8)}")
+                    f"host={_trunc(db_host, 12)}, user={_trunc(db_user)}, db={db_name}")
 
         if verify_identity and ("elb.amazonaws.com" in db_host or ("amazonaws.com" in db_host and "rds.amazonaws.com" not in db_host)):
             effective_verify_identity = False
@@ -953,8 +957,8 @@ def _delete_window_rows(brand_index: int, table_name: str, ts_col: str,
 # ---------------------------
 async def fetch_orders_async(api_base_url: str, access_token: str, start_date: str,
                              end_date: str, date_filter_field: str) -> List[Dict]:
-    headers = {"X-Shopify-Access-Token": access_token}
     order_list: List[Dict] = []
+    retried_auth = False
 
     # Ensure refunds/cancel snapshots are present
     fields = (
@@ -987,7 +991,15 @@ async def fetch_orders_async(api_base_url: str, access_token: str, start_date: s
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         while url:
             try:
-                async with session.get(url, headers=headers) as response:
+                used_token = resolve_token(access_token)
+                async with session.get(url, headers={"X-Shopify-Access-Token": used_token}) as response:
+                    if response.status == 401 and isinstance(access_token, TokenProvider):
+                        if not retried_auth and access_token(used_token) != used_token:
+                            retried_auth = True
+                            continue
+                        access_token.rejected()
+                        access_token.raise_if_failed()
+
                     if response.status == 429:
                         retry_after = int(response.headers.get('Retry-After', 2))
                         logger.warning(f"Rate limited, waiting {retry_after}s")
@@ -1005,6 +1017,7 @@ async def fetch_orders_async(api_base_url: str, access_token: str, start_date: s
 
                     order_list.extend(orders)
                     attempt = 0
+                    retried_auth = False
 
                     # parse Link header for next
                     link_header = response.headers.get('Link', '')
@@ -2990,8 +3003,7 @@ def fetch_shopify_sessions_via_shopifyql(
     url = f"https://{shop_name}.myshopify.com/admin/api/{shopifyql_api_version}/graphql.json"
     headers = {
         "Content-Type": "application/json",
-        "X-Shopify-Access-Token": access_token,
-    }
+            }
 
     # --- NEW: short-lived session + manual retry on connection errors ---
     session = _make_shopifyql_session()
@@ -3002,7 +3014,8 @@ def fetch_shopify_sessions_via_shopifyql(
         for attempt in range(1, 4):  # up to 3 tries
             try:
                 with timed(f"ShopifyQL fetch (sessions DURING today) [attempt {attempt}/3]"):
-                    resp = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
+                    resp = send_with_token(access_token, lambda tok: session.post(
+                        url, headers={**headers, "X-Shopify-Access-Token": tok}, data=json.dumps(payload), timeout=60))
                 last_exc = None
                 break  # success
             except Exception as e:
@@ -3137,8 +3150,7 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
     url = f"https://{shop_name}.myshopify.com/admin/api/{shopifyql_api_version}/graphql.json"
     headers = {
         "Content-Type": "application/json",
-        "X-Shopify-Access-Token": access_token,
-    }
+            }
 
     session = _make_shopifyql_session()
     try:
@@ -3146,7 +3158,8 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
         for attempt in range(1, 4):
             try:
                 with timed(f"ShopifyQL hourly fetch ({date_clause}) [attempt {attempt}/3]"):
-                    resp = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
+                    resp = send_with_token(access_token, lambda tok: session.post(
+                        url, headers={**headers, "X-Shopify-Access-Token": tok}, data=json.dumps(payload), timeout=60))
                 break
             except Exception as e:
                 logger.warning(f"⚠️ Attempt {attempt}/3 failed: {e}")
@@ -3478,11 +3491,12 @@ def fetch_shopify_utm_sessions_daily(
     
     payload = {"query": graphql_query}
     url = f"https://{shop_name}.myshopify.com/admin/api/2025-10/graphql.json"
-    headers = { "Content-Type": "application/json", "X-Shopify-Access-Token": access_token }
+    headers = { "Content-Type": "application/json" }
     
     session = _make_shopifyql_session()
     try:
-        resp = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
+        resp = send_with_token(access_token, lambda tok: session.post(
+            url, headers={**headers, "X-Shopify-Access-Token": tok}, data=json.dumps(payload), timeout=60))
         if resp.status_code != 200: return []
         body = resp.json()
         table_data = body.get("data", {}).get("shopifyqlQuery", {}).get("tableData")
@@ -3630,11 +3644,12 @@ def fetch_shopify_referrer_sessions_daily(
     
     payload = {"query": graphql_query}
     url = f"https://{shop_name}.myshopify.com/admin/api/2025-10/graphql.json"
-    headers = { "Content-Type": "application/json", "X-Shopify-Access-Token": access_token }
+    headers = { "Content-Type": "application/json" }
     
     session = _make_shopifyql_session()
     try:
-        resp = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
+        resp = send_with_token(access_token, lambda tok: session.post(
+            url, headers={**headers, "X-Shopify-Access-Token": tok}, data=json.dumps(payload), timeout=60))
         if resp.status_code != 200: return []
         body = resp.json()
         table_data = body.get("data", {}).get("shopifyqlQuery", {}).get("tableData")
@@ -3834,7 +3849,7 @@ def process_single_brand(brand_index: int):
 
     shop_name = os.environ.get(f"SHOP_NAME_{brand_index}")
     api_version = os.environ.get(f"API_VERSION_{brand_index}")
-    access_token = os.environ.get(f"ACCESS_TOKEN_{brand_index}")
+    access_token = _token_providers.get(brand_index) or os.environ.get(f"ACCESS_TOKEN_{brand_index}")
     shop_currency = os.environ.get(f"SHOP_CURRENCY_{brand_index}", "").upper()
     session_url = os.environ.get(f"SESSION_URL_{brand_index}", "")
     x_brand_name = ""
@@ -4119,17 +4134,24 @@ def process_main_backfill_event(data: dict) -> bool:
     start_ymd, end_ymd = get_onboarding_backfill_window()
     print(f"📦 [BACKFILL] Starting main onboarding backfill for {brand_tag} ({start_ymd} -> {end_ymd})")
 
+    token = TokenProvider(brand_id)
+    brand_index = brand_tag_to_index_map.get(str(brand_tag).lower())
+    _token_providers[brand_index] = token
+
     try:
         if not _run_main_backfill_for_brand(brand_tag):
             print(f"❌ [BACKFILL] Main data backfill failed for {brand_tag}")
             return False
+        token.raise_if_failed()  # fetchers swallow errors; an auth failure must fail the job
         print(f"✅ [BACKFILL] Main data backfill completed for {brand_tag}")
         return True
     except Exception as err:
+        token.raise_if_failed()
         print(f"❌ [BACKFILL] Main onboarding backfill failed for {brand_tag}: {err}")
         logger.exception("Main onboarding backfill failed")
         return False
     finally:
+        _token_providers.pop(brand_index, None)
         brand_idx = brand_tag_to_index_map.get(str(brand_tag).lower())
         logger.info(f"🧹 Beginning post-backfill cleanup for brand_tag={brand_tag}, brand_idx={brand_idx}")
         cleanup_brand_runtime(brand_idx)

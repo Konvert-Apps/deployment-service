@@ -22,6 +22,7 @@ from shared.utils.encryption import decrypt
 from shared.utils.logger import get_logger
 from scripts.backfill_common import build_inclusive_date_range, get_onboarding_backfill_window
 from scripts.backfill_hourly_products_data import fetch_brand_config, sync_products
+from services.shopify_token_manager import TokenProvider, send_with_token
 
 load_dotenv(os.path.join(root_dir, ".env"))
 
@@ -54,7 +55,7 @@ def build_day_clause(target_ymd: str) -> str:
 
 def run_shopifyql_query(brand_info: Dict[str, Any], shopifyql: str, label: str) -> List[Dict[str, Any]]:
     shop_name = brand_info["shop_name"]
-    token = decrypt(brand_info["access_token"])
+    token = brand_info.get("token_provider") or decrypt(brand_info["access_token"])
     api_version = brand_info.get("api_version", API_VERSION)
     url = f"https://{shop_name}.myshopify.com/admin/api/{api_version}/graphql.json"
     escaped_query = shopifyql.replace('"', '\\"')
@@ -63,15 +64,15 @@ def run_shopifyql_query(brand_info: Dict[str, Any], shopifyql: str, label: str) 
     }
 
     while True:
-        resp = requests.post(
+        resp = send_with_token(token, lambda tok: requests.post(
             url,
             json=graphql,
             headers={
                 "Content-Type": "application/json",
-                "X-Shopify-Access-Token": token,
+                "X-Shopify-Access-Token": tok,
             },
             timeout=60,
-        )
+        ))
 
         if resp.status_code == 429:
             retry_after = int(resp.headers.get("Retry-After", 3))
@@ -413,12 +414,15 @@ def upsert_hourly_sessions_summary(conn, rows: List[Dict[str, Any]], target_ymd:
         cursor.close()
 
 
-def process_brand(brand_id: str, brand_tag: str, start_ymd: str, end_ymd: str) -> bool:
+def process_brand(brand_id: str, brand_tag: str, start_ymd: str, end_ymd: str, token=None) -> bool:
     logger.info(f"📦 [{brand_tag}] Starting products-pipeline backfill for onboarding window {start_ymd} -> {end_ymd}")
     config = fetch_brand_config(brand_id)
     if not config:
         logger.error(f"❌ [{brand_tag}] Missing brand config for products pipeline backfill.")
         return False
+
+    if token is not None:
+        config["token_provider"] = token
 
     conn = None
     try:
@@ -459,4 +463,7 @@ def process_event(data: dict) -> bool:
         return False
 
     start_ymd, end_ymd = get_onboarding_backfill_window()
-    return process_brand(brand_id, brand_tag, start_ymd, end_ymd)
+    token = TokenProvider(brand_id)
+    ok = process_brand(brand_id, brand_tag, start_ymd, end_ymd, token)
+    token.raise_if_failed()  # fetchers swallow errors; an auth failure must fail the job
+    return ok

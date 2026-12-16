@@ -22,6 +22,7 @@ if root_dir not in sys.path:
 
 from shared.utils.encryption import decrypt
 from dotenv import load_dotenv
+from services.shopify_token_manager import TokenProvider, send_with_token
 from scripts.backfill_common import build_inclusive_date_range, get_hourly_products_backfill_window
 
 # Load .env
@@ -179,16 +180,17 @@ def ensure_tables(conn):
 
 def sync_products(brand_info, conn):
     shop_name = brand_info['shop_name']
-    token = decrypt_value(brand_info['access_token'])
+    token = brand_info.get('token_provider') or decrypt_value(brand_info['access_token'])
     api_version = brand_info.get('api_version', API_VERSION)
     
     url = f"https://{shop_name}.myshopify.com/admin/api/{api_version}/products.json?limit=250&fields=id,title,status,handle,product_type"
-    headers = {"X-Shopify-Access-Token": token, "Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json"}
     
     cursor = conn.cursor()
     try:
         while url:
-            resp = requests.get(url, headers=headers, timeout=60)
+            resp = send_with_token(token, lambda tok: requests.get(
+                url, headers={**headers, "X-Shopify-Access-Token": tok}, timeout=60))
             if resp.status_code == 429:
                 retry = int(resp.headers.get("Retry-After", 2))
                 time.sleep(retry)
@@ -230,11 +232,11 @@ def sync_products(brand_info, conn):
 
 def run_shopifyql(brand_info, query, label):
     shop_name = brand_info['shop_name']
-    token = decrypt_value(brand_info['access_token'])
+    token = brand_info.get('token_provider') or decrypt_value(brand_info['access_token'])
     api_version = brand_info.get('api_version', API_VERSION)
     
     endpoint = f"https://{shop_name}.myshopify.com/admin/api/{api_version}/graphql.json"
-    headers = {"X-Shopify-Access-Token": token, "Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json"}
     
     escaped_query = query.replace('"', '\\"')
     graphql = {
@@ -243,7 +245,8 @@ def run_shopifyql(brand_info, query, label):
     
     for attempt in range(5):
         try:
-            resp = requests.post(endpoint, json=graphql, headers=headers, timeout=60)
+            resp = send_with_token(token, lambda tok: requests.post(
+                endpoint, json=graphql, headers={**headers, "X-Shopify-Access-Token": tok}, timeout=60))
             if resp.status_code == 429:
                 time.sleep(int(resp.headers.get("Retry-After", 5)))
                 continue
@@ -350,7 +353,7 @@ def _aggregate_hourly_session_rows(raw_rows: List[Dict[str, Any]]) -> List[Dict[
 # Orchestration
 # --------------------------
 
-def process_brand(brand_id: str, brand_tag: str, start_ymd: str, end_ymd: str) -> bool:
+def process_brand(brand_id: str, brand_tag: str, start_ymd: str, end_ymd: str, token=None) -> bool:
     logger.info(f"🚀 Processing brand: {brand_tag} ({brand_id})")
     config = fetch_brand_config(brand_id)
     if not config:
@@ -363,6 +366,9 @@ def process_brand(brand_id: str, brand_tag: str, start_ymd: str, end_ymd: str) -
     db_port = int(config.get('port', 3306))
     db_name = config.get('db_database', brand_tag)
     
+    if token is not None:
+        config["token_provider"] = token
+
     conn = None
     try:
         conn = mysql.connector.connect(
@@ -497,7 +503,9 @@ def process_event(data: dict) -> bool:
     logger.info(
         f"📦 [{brand_tag}] Starting hourly product backfill for configured window {start_ymd} -> {end_ymd}"
     )
-    ok = process_brand(brand_id, brand_tag, start_ymd, end_ymd)
+    token = TokenProvider(brand_id)
+    ok = process_brand(brand_id, brand_tag, start_ymd, end_ymd, token)
+    token.raise_if_failed()  # fetchers swallow errors; an auth failure must fail the job
     if ok:
         logger.info(f"✅ [{brand_tag}] Hourly product backfill completed.")
     return ok
