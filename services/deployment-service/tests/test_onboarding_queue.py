@@ -99,8 +99,15 @@ def test_recovery_rolls_back_orphans_and_releases_locks(queue):
         seen.append((jid, actions))
         return {"rollback_status": "completed", "rollback_errors": "[]"}
 
-    assert queue.recover_orphaned_jobs(rollback=rollback) == 1
+    recovered = []
+
+    def on_recovered(jid, job, status):
+        assert queue.client.hget(f"deployment-service:onboarding:job:{jid}", "status") == "failed"
+        recovered.append((jid, job["brand_id"], status))
+
+    assert queue.recover_orphaned_jobs(rollback=rollback, on_recovered=on_recovered) == 1
     assert seen == [(job_id, [{"action": "drop_database", "db": "ACME"}])]
+    assert recovered == [(job_id, "1", "completed")]
     job = queue.client.hgetall(f"deployment-service:onboarding:job:{job_id}")
     assert job["status"] == "failed" and job["rollback_status"] == "completed"
     assert queue.enqueue(_payload("1", "Acme"))  # locks released

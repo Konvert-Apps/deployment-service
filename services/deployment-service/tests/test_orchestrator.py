@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 
 import services.orchestrator as orch
@@ -105,6 +107,46 @@ def test_success_runs_no_rollback(env):
     assert orch.run_pipeline(dict(JOB), queue=queue) is True
     assert env.executors.calls == []
     assert "rollback_status" not in queue.fields
+
+
+def test_terminal_alert_includes_completed_rollback_after_retries(env):
+    env.monkeypatch.setenv("NUM_OF_RETRIES", "1")
+    provision = Mock(return_value=False)
+    env.monkeypatch.setattr(orch, "process_clone_db", provision)
+    dispatcher = Mock()
+    queue = FakeQueue()
+
+    assert orch.run_pipeline(dict(JOB), queue=queue, alerts=dispatcher) is False
+
+    assert provision.call_count == 2
+    dispatcher.report.assert_called_once()
+    alert = dispatcher.report.call_args.args[0]
+    assert alert.component.startswith("Step 2/")
+    assert alert.rollback_status == queue.fields["rollback_status"] == "completed"
+
+
+def test_successful_retry_does_not_report_an_alert(env):
+    env.monkeypatch.setenv("NUM_OF_RETRIES", "1")
+    provision = Mock(side_effect=[False, True])
+    env.monkeypatch.setattr(orch, "process_clone_db", provision)
+    dispatcher = Mock()
+
+    assert orch.run_pipeline(dict(JOB), alerts=dispatcher) is True
+    assert provision.call_count == 2
+    dispatcher.report.assert_not_called()
+
+
+def test_partial_rollback_marks_alert_as_needing_cleanup(env):
+    env.fail_step(5)
+    executors = RecordingExecutors(fail={"drop_database"})
+    env.monkeypatch.setattr(rollback_mod, "_default_executors", lambda: executors)
+    dispatcher = Mock()
+
+    assert orch.run_pipeline(dict(JOB), queue=FakeQueue(), alerts=dispatcher) is False
+
+    alert = dispatcher.report.call_args.args[0]
+    assert alert.rollback_status == "partial"
+    assert alert.needs_cleanup
 
 
 @pytest.mark.parametrize("failed_step", range(1, 10))

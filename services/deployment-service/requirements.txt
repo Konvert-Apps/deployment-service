@@ -12,3 +12,4 @@ fastapi
 uvicorn
 pymongo
 redis
+boto3

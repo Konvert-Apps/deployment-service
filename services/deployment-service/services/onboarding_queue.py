@@ -5,7 +5,6 @@ from typing import Any, Callable, Dict, List, Optional
 from uuid import uuid4
 
 from redis import Redis
-from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from shared.utils.logger import get_logger
 from services.workflow import tenant_db_name
@@ -50,6 +49,7 @@ class OnboardingQueue:
             self.redis_uri,
             decode_responses=True,
             socket_connect_timeout=5,
+            socket_timeout=30,
             health_check_interval=30,
         )
         self.blocking_client = Redis.from_url(
@@ -123,24 +123,25 @@ class OnboardingQueue:
             raise
 
     def pop(self, timeout: int = 5) -> Optional[Dict[str, Any]]:
-        try:
-            item = self.blocking_client.blpop(QUEUE_KEY, timeout=timeout)
-        except RedisTimeoutError:
-            logger.warning("Redis BLPOP socket timed out while waiting for onboarding jobs; continuing")
-            return None
+        item = self.blocking_client.blpop(QUEUE_KEY, timeout=timeout)
         if not item:
             return None
         _, raw_payload = item
-        return json.loads(raw_payload)
+        job = json.loads(raw_payload)
+        if not isinstance(job, dict) or not isinstance(job.get("job_id"), str) or not job["job_id"]:
+            raise ValueError("Queued onboarding payload is missing a valid job ID")
+        return job
 
     def recover_orphaned_jobs(
         self,
         rollback: Optional[Callable[[str, List[Dict[str, Any]]], Dict[str, str]]] = None,
+        on_recovered: Optional[Callable[[str, Dict[str, str], str], None]] = None,
     ) -> int:
         """Fail jobs left in 'running' by a dead worker, roll them back, release their locks.
 
         `rollback(job_id, actions)` replays the job's persisted undo actions and returns
         the rollback_* fields to store on the job hash.
+        `on_recovered(job_id, job, rollback_status)` runs after the failed status is saved.
 
         Only safe when a single worker service owns the queue (jobs are popped, so a
         'running' job at startup can only belong to a previous, now-dead process).
@@ -150,6 +151,7 @@ class OnboardingQueue:
             if self.client.hget(job_key, "status") != "running":
                 continue
             job_id = job_key.rsplit(":", 1)[-1]
+            rollback_status = "unverified"
             if rollback is not None:
                 actions = self.get_rollback_actions(job_id)
                 try:
@@ -158,7 +160,10 @@ class OnboardingQueue:
                     logger.exception(f"Rollback of orphaned job {job_id} raised")
                     fields = {"rollback_status": "partial", "rollback_errors": json.dumps([str(exc)])}
                 self.set_job_fields(job_id, fields)
-            self.mark_finished(job_id, "failed", "worker restarted while job was running")
+                rollback_status = fields.get("rollback_status", "unverified")
+            job = self.mark_finished(job_id, "failed", "worker restarted while job was running")
+            if on_recovered is not None:
+                on_recovered(job_id, job, rollback_status)
             logger.warning(f"Recovered orphaned onboarding job {job_id}: rolled back, marked failed, locks released")
             recovered += 1
         return recovered
@@ -182,7 +187,7 @@ class OnboardingQueue:
             },
         )
 
-    def mark_finished(self, job_id: str, status: str, error: str = "") -> None:
+    def mark_finished(self, job_id: str, status: str, error: str = "") -> Dict[str, str]:
         job_key = self._job_key(job_id)
         job_meta = self.client.hgetall(job_key)
         brand_id = job_meta.get("brand_id")
@@ -206,3 +211,4 @@ class OnboardingQueue:
             if self.client.get(active_db_key) == job_id:
                 pipe.delete(active_db_key)
         pipe.execute()
+        return job_meta

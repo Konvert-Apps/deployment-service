@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, TypeVar
 import requests
 
 from shared.utils.logger import get_logger
+from services.alerts import AlertDispatcher, AlertEvent
 from services.rollback import RollbackLog
 from services.workflow import (
     STATE_INITIATED,
@@ -297,13 +298,13 @@ STEPS: List[Step] = [
 # Pipeline
 # ---------------------------------------------------------------------------
 
-def run_pipeline(initial_data: Dict[str, Any], queue=None) -> bool:
+def run_pipeline(initial_data: Dict[str, Any], queue=None, alerts: AlertDispatcher | None = None) -> bool:
     """Run all steps. On failure, undo everything this job created. Returns success.
 
     `queue` (OnboardingQueue) is optional; when given, undo actions are persisted on
     the job hash (for crash recovery) and the rollback outcome is written there too.
     """
-    brand_id = str(initial_data.get("brand_id", "unknown"))
+    brand_id = str(initial_data.get("brand_id", "unknown")).strip()
     brand_name = initial_data.get("brand_name", "Unknown Brand")
     job_id = str(initial_data.get("job_id", "")).strip()
     log_prefix = _prefix(job_id)
@@ -316,6 +317,12 @@ def run_pipeline(initial_data: Dict[str, Any], queue=None) -> bool:
     def retry(fn: Callable[[], Any], label: str) -> Any:
         return _run_with_retries(fn, step_label=label, brand_id=brand_id, brand_name=brand_name, log_prefix=log_prefix)
 
+    def report_failure(component: str, reason: str, rollback_status: str) -> None:
+        if alerts is not None:
+            alerts.report(AlertEvent(
+                "ONBOARDING_FAILED", component, reason, brand_id, brand_name, job_id, rollback_status,
+            ))
+
     announce(f"Starting pipeline for {brand_name}")
 
     # Step 0: pre-flight. Refuse to touch a brand that already has any resources, so
@@ -327,18 +334,19 @@ def run_pipeline(initial_data: Dict[str, Any], queue=None) -> bool:
     except Exception as exc:
         announce(f"Failed at pre-flight check: could not verify brand is new: {exc}")
         logger.exception(f"Pre-flight check failed for {brand_name}")
+        report_failure("Preflight", f"Could not verify brand resources ({type(exc).__name__}).", "none")
         return False
     if existing:
         announce(f"Failed at pre-flight check: brand already exists ({'; '.join(existing)}). Nothing was changed.")
         return False
 
     rollback = RollbackLog(queue, job_id)
-    current = 0
+    component = "Onboarding"
     forced_fail_after = _forced_failure_step()
     try:
         for step in STEPS:
-            current = step.number
-            announce(f"Step {step.number}/{TOTAL_STEPS}: {step.title}")
+            component = f"Step {step.number}/{TOTAL_STEPS}: {step.title}"
+            announce(component)
             for action in step.undo(data):
                 rollback.record(action)
             data = step.run(data, retry)
@@ -349,13 +357,13 @@ def run_pipeline(initial_data: Dict[str, Any], queue=None) -> bool:
             if forced_fail_after == step.number:
                 raise StepFailed(f"Forced failure after step {step.number} (ONBOARDING_FAIL_AFTER_STEP)")
     except StepFailed as exc:
-        announce(f"Failed at Step {current}: {exc}")
-        _rollback(rollback, announce)
+        announce(f"Failed at Step {step.number}: {exc}")
+        report_failure(component, str(exc), _rollback(rollback, announce))
         return False
     except Exception as exc:
         announce(f"Critical error in pipeline for {brand_name}: {exc}")
         logger.exception(f"Pipeline failed for {brand_name}")
-        _rollback(rollback, announce)
+        report_failure(component, f"Unexpected onboarding error ({type(exc).__name__}).", _rollback(rollback, announce))
         return False
 
     data["state"] = STATE_DATA_BACKFILL_COMPLETED
@@ -366,19 +374,21 @@ def run_pipeline(initial_data: Dict[str, Any], queue=None) -> bool:
     return True
 
 
-def _rollback(rollback: RollbackLog, announce: Callable[[str], None]) -> None:
+def _rollback(rollback: RollbackLog, announce: Callable[[str], None]) -> str:
     if not rollback.actions:
         announce("Rollback: nothing to undo")
-        rollback.execute(announce)  # still records rollback_status=none on the job
-        return
-    announce(f"Rollback: undoing {len(rollback.actions)} action(s) created by this job")
+    else:
+        announce(f"Rollback: undoing {len(rollback.actions)} action(s) created by this job")
     try:
         ok, errors = rollback.execute(announce)
     except Exception as exc:  # e.g. Redis down while writing the outcome
         logger.exception("Rollback raised")
         announce(f"Rollback: aborted with error: {exc}")
-        return
+        return "unverified" if rollback.actions else "none"
+    if not rollback.actions:
+        return "none"
     if ok:
         announce("Rollback: completed, all resources created by this job were removed")
     else:
         announce(f"Rollback: PARTIAL, {len(errors)} action(s) failed; clean up manually: {errors}")
+    return "completed" if ok else "partial"

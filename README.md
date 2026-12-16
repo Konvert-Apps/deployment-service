@@ -199,6 +199,35 @@ doesn't, `arch-auth` is used.
 instead of the tenant API, and enables `ONBOARDING_FAIL_AFTER_STEP=N`, which fails a job after
 step N to exercise rollback).
 
+## Operational alerts
+
+The onboarding worker reports terminal failures after retries and cleanup, interrupted
+jobs found during startup, and worker or Redis failures that prevent processing. Each alert
+includes the affected job and the cleanup result when available. Partial or unverified cleanup
+raises the priority. The first successful onboarding for an affected brand sends a recovery.
+Routine request conflicts, validation errors, and retries that succeed stay in the service logs.
+
+Set the variables for either or both channels in the worker's `.env`.
+
+| Variable | Purpose |
+|---|---|
+| `ALERT_ENV_LABEL` | Optional label such as `production` or `staging` |
+| `SLACK_ALERTS_WEBHOOK_URL` | Slack incoming webhook URL |
+| `SLACK_ALERTS_SWITCH` | Defaults to `true`. Set to `false` to disable Slack |
+| `ALERT_EMAIL_TO` | Comma-separated recipient addresses |
+| `ALERT_EMAIL_FROM` | Gmail sender address or a verified SES sender identity |
+| `EMAIL_ALERTS_SWITCH` | Defaults to `true`. Set to `false` to disable email |
+| `GMAIL_APP_PASS` | Gmail app password. When omitted, the worker uses AWS SES for email |
+| `AWS_REGION` or `AWS_DEFAULT_REGION` | SES region when using SES. AWS credentials come from the SDK's default credential chain, such as the worker's IAM role with `ses:SendEmail` |
+
+Delivery uses a bounded in-process queue. Repeated failures for the same brand, step, and
+reason are grouped until recovery, with priority escalation if cleanup later needs attention.
+Repeated worker errors are grouped until the affected operation succeeds. A restart clears
+the alert history. Failed deliveries are logged, and channel failures leave onboarding and
+rollback results intact. An external monitor is needed for immediate worker or host outage alerts.
+Operational alerts can run in `TEST_MODE` with staging destinations so the forced-failure hook
+can exercise delivery. QStash business alerts use their own configuration.
+
 ## Running
 
 ```bash
