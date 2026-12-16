@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import traceback
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -30,6 +31,8 @@ logger = get_logger("deployment-service.backfill_products_pipeline")
 
 SHOPIFYQL_TIMEZONE = os.getenv("SHOPIFYQL_TIMEZONE", "Asia/Kolkata")
 API_VERSION = os.getenv("API_VERSION", "2024-04")
+MAX_ATTEMPTS = 5
+MAX_THROTTLE_WAITS = 20
 
 
 def format_shopifyql_table(table_data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -53,7 +56,34 @@ def build_day_clause(target_ymd: str) -> str:
     return f"SINCE {target_ymd}T00:00:00 UNTIL {target_ymd}T23:59:59"
 
 
+class ShopifyQLFetchError(RuntimeError):
+    """A query that could not be fetched. Not the same as a day with no data."""
+
+
+def _throttle_wait_seconds(errors) -> Optional[float]:
+    """Seconds until Shopify's limit window resets, or None if this is not a throttle."""
+    for error in errors if isinstance(errors, list) else []:
+        extensions = (error or {}).get("extensions") or {}
+        reset_at = (extensions.get("cost") or {}).get("windowResetAt")
+        if extensions.get("code") == "THROTTLED" and reset_at:
+            try:
+                reset = datetime.fromisoformat(str(reset_at).replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            return max(0.0, (reset - datetime.now(timezone.utc)).total_seconds()) + 0.25
+    return None
+
+
+def _is_access_denied(errors) -> bool:
+    return isinstance(errors, list) and any(
+        ((error or {}).get("extensions") or {}).get("code") == "ACCESS_DENIED" for error in errors
+    )
+
+
 def run_shopifyql_query(brand_info: Dict[str, Any], shopifyql: str, label: str) -> List[Dict[str, Any]]:
+    """Rows for the query ([] for a day with no data). Raises ShopifyQLFetchError otherwise,
+    so that callers never overwrite stored data because a request failed."""
+    tag = brand_info["brand_tag"]
     shop_name = brand_info["shop_name"]
     token = brand_info.get("token_provider") or decrypt(brand_info["access_token"])
     api_version = brand_info.get("api_version", API_VERSION)
@@ -63,36 +93,50 @@ def run_shopifyql_query(brand_info: Dict[str, Any], shopifyql: str, label: str) 
         "query": f'query {{ shopifyqlQuery(query: "{escaped_query}") {{ tableData {{ rows columns {{ name }} }} parseErrors }} }}'
     }
 
+    attempts = 0
+    throttle_waits = 0
     while True:
-        resp = send_with_token(token, lambda tok: requests.post(
-            url,
-            json=graphql,
-            headers={
-                "Content-Type": "application/json",
-                "X-Shopify-Access-Token": tok,
-            },
-            timeout=60,
-        ))
+        wait = None  # set when Shopify says how long to wait; that does not use up an attempt
+        try:
+            resp = send_with_token(token, lambda tok: requests.post(
+                url,
+                json=graphql,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Shopify-Access-Token": tok,
+                },
+                timeout=60,
+            ))
+            if resp.status_code == 429:
+                wait = float(resp.headers.get("Retry-After", 3))
+                reason = "HTTP 429"
+            else:
+                payload = resp.json()
+                errors = payload.get("errors")
+                res = (payload.get("data") or {}).get("shopifyqlQuery")
+                if resp.status_code == 200 and not errors and res and not res.get("parseErrors"):
+                    rows = format_shopifyql_table(res.get("tableData") or {})
+                    logger.info(f"[{tag}] ShopifyQL {label} fetched {len(rows)} rows.")
+                    return rows
+                detail = errors or (res or {}).get("parseErrors") or "missing payload"
+                reason = f"HTTP {resp.status_code}: {str(detail)[:500]}"
+                if _is_access_denied(errors):
+                    raise ShopifyQLFetchError(f"ShopifyQL {label} was refused: {reason}")
+                wait = _throttle_wait_seconds(errors)
+        except (requests.RequestException, ValueError) as exc:
+            reason = type(exc).__name__
 
-        if resp.status_code == 429:
-            retry_after = int(resp.headers.get("Retry-After", 3))
-            logger.info(f"[{brand_info['brand_tag']}] ShopifyQL {label} rate-limited, sleeping {retry_after}s")
-            time.sleep(retry_after)
+        if wait is not None and throttle_waits < MAX_THROTTLE_WAITS:
+            throttle_waits += 1
+            logger.info(f"[{tag}] ShopifyQL {label} throttled, waiting {wait:.0f}s")
+            time.sleep(wait)
             continue
 
-        payload = resp.json()
-        if resp.status_code != 200 or payload.get("errors"):
-            logger.error(f"[{brand_info['brand_tag']}] ShopifyQL {label} failed: HTTP {resp.status_code}")
-            return []
-
-        res = payload.get("data", {}).get("shopifyqlQuery")
-        if not res or res.get("parseErrors"):
-            logger.error(f"[{brand_info['brand_tag']}] ShopifyQL {label} parse errors: {res.get('parseErrors') if res else 'missing payload'}")
-            return []
-
-        rows = format_shopifyql_table(res.get("tableData", {}))
-        logger.info(f"[{brand_info['brand_tag']}] ShopifyQL {label} fetched {len(rows)} rows.")
-        return rows
+        attempts += 1
+        if attempts >= MAX_ATTEMPTS:
+            raise ShopifyQLFetchError(f"ShopifyQL {label} failed after {attempts} attempts: {reason}")
+        logger.warning(f"[{tag}] ShopifyQL {label} failed (attempt {attempts}/{MAX_ATTEMPTS}), retrying: {reason}")
+        time.sleep(2 ** attempts)
 
 
 def fetch_shopifyql_sessions(brand_info: Dict[str, Any], target_ymd: str) -> List[Dict[str, Any]]:
