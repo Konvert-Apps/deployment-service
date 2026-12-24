@@ -92,10 +92,11 @@ def process_event(data: dict) -> str | None:
                 db = client["pagespeed_brands"]
                 collection = db["brands"]
                 
-                # Upsert to prevent duplicates
+                # Upsert to prevent duplicates. New brands start active; an existing
+                # document keeps whatever is_active it already has.
                 collection.update_one(
                     {"brand_name": brand_name},
-                    {"$addToSet": {"urls": website_url}},
+                    {"$addToSet": {"urls": website_url}, "$setOnInsert": {"is_active": True}},
                     upsert=True
                 )
                 print(f"✅ Created/Updated MongoDB document for {brand_name}")
