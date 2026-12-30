@@ -9,7 +9,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from services.onboarding_queue import DuplicateJobError, OnboardingQueue
+from services.onboarding_queue import DuplicateJobError, JOB_KEY_PREFIX, OnboardingQueue
+from services.snapshot_queue import SnapshotQueue
 from services.shopify_token_manager import (
     ACCESS_TOKEN_REFRESH_FAILED,
     CREDENTIAL_NOT_FOUND,
@@ -192,6 +193,58 @@ async def delete_tenant_endpoint(
     except Exception as e:
         logger.exception(f"Internal error during deletion of tenant {brand_id}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class SnapshotRetryRequest(BaseModel):
+    # Defaults to the brand's most recent successful onboarding run.
+    onboarding_job_id: Optional[str] = None
+
+
+def _latest_successful_onboarding(brand_id: str) -> Optional[dict]:
+    queue = OnboardingQueue()
+    latest = None
+    for key in queue.client.scan_iter(match=f"{JOB_KEY_PREFIX}:*", count=100):
+        job = queue.client.hgetall(key)
+        if job.get("brand_id") != brand_id or job.get("status") != "succeeded":
+            continue
+        if latest is None or job.get("finished_at", "") > latest.get("finished_at", ""):
+            latest = job
+    return latest
+
+
+@app.post("/tenant/{brand_id}/snapshot/retry", status_code=status.HTTP_202_ACCEPTED)
+async def retry_snapshot_endpoint(
+    brand_id: int,
+    payload: Optional[SnapshotRetryRequest] = None,
+    x_pipeline_key: str = Header(None, alias="x-pipeline-key"),
+):
+    """Re-queue the initial brand snapshot without re-running onboarding."""
+    required_key = os.getenv("PIPELINE_AUTH_HEADER")
+    if not required_key:
+        raise HTTPException(status_code=500, detail="PIPELINE_AUTH_HEADER missing")
+    if x_pipeline_key != required_key:
+        raise HTTPException(status_code=401, detail="Invalid key")
+
+    brand_key = str(brand_id)
+    onboarding_job_id = (payload.onboarding_job_id if payload else None) or ""
+    brand_name = ""
+    try:
+        job = await run_in_threadpool(_latest_successful_onboarding, brand_key)
+        if job:
+            brand_name = job.get("brand_name", "")
+            onboarding_job_id = onboarding_job_id or job.get("job_id", "")
+        if not onboarding_job_id:
+            raise HTTPException(status_code=404, detail="No successful onboarding run found for this brand")
+        job_id = await run_in_threadpool(
+            lambda: SnapshotQueue().enqueue(brand_key, brand_name, onboarding_job_id, force=True)
+        )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception(f"Could not queue snapshot retry for brand_id={brand_id}")
+        raise HTTPException(status_code=500, detail="Could not queue the snapshot job")
+    return {"status": "queued", "brand_id": brand_id, "snapshot_job_id": job_id}
+
 
 class ShopifyTokenRequest(BaseModel):
     brand_id: int
