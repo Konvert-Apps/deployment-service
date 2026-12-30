@@ -24,6 +24,7 @@ import asyncio
 import aiohttp
 import requests
 from scripts.backfill_common import get_onboarding_backfill_window
+from scripts.mysql_pool_checkout import checkout_live_connection
 from scripts.backfill_products_pipeline_data import process_event as process_products_pipeline_backfill
 from scripts.backfill_hourly_products_data import process_event as process_hourly_products_backfill
 from scripts.backfill_utm_aggregation import process_event as process_utm_aggregation_backfill
@@ -859,16 +860,9 @@ def get_db_connection(brand_index: int, attempts: int = 10, sleep_s: float = 0.2
     if not pool:
         raise ValueError(f"No connection pool for brand {brand_index}")
 
-    last_err = None
-    for _ in range(attempts):
-        try:
-            cnx = pool.get_connection()
-            break
-        except mysql.connector.errors.PoolError as e:
-            last_err = e
-            time.sleep(sleep_s)
-    else:
-        raise last_err or mysql.connector.errors.PoolError("Failed getting connection; pool exhausted")
+    # Verified checkout: pooled connections can be silently dropped by the NLB
+    # while idle, so ping/reconnect before handing one out.
+    cnx = checkout_live_connection(pool, attempts=attempts, sleep_s=sleep_s)
 
     try:
         yield cnx
