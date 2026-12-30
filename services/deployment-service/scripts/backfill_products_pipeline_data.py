@@ -22,6 +22,7 @@ if root_dir not in sys.path:
 from shared.utils.encryption import decrypt
 from shared.utils.logger import get_logger
 from scripts.backfill_common import build_inclusive_date_range, get_onboarding_backfill_window
+from scripts.mysql_pool_checkout import connect_with_retry
 from scripts.backfill_hourly_products_data import fetch_brand_config, sync_products
 from services.shopify_token_manager import TokenProvider, send_with_token
 
@@ -189,14 +190,14 @@ def fetch_shopifyql_hourly_sessions(brand_info: Dict[str, Any], target_ymd: str)
 
 
 def connect_db(config: Dict[str, Any], brand_tag: str):
-    return mysql.connector.connect(
+    return connect_with_retry(lambda: mysql.connector.connect(
         host=config["db_host"],
         user=config["db_user"],
         password=decrypt(config["db_password"]),
         port=int(config.get("port", 3306)),
         database=config.get("db_database", brand_tag),
         ssl_disabled=str(config["db_host"]).lower() in ["localhost", "127.0.0.1"],
-    )
+    ))
 
 
 def ensure_tables(conn) -> None:

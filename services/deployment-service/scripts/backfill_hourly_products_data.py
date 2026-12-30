@@ -24,6 +24,7 @@ from shared.utils.encryption import decrypt
 from dotenv import load_dotenv
 from services.shopify_token_manager import TokenProvider, send_with_token
 from scripts.backfill_common import build_inclusive_date_range, get_hourly_products_backfill_window
+from scripts.mysql_pool_checkout import connect_with_retry
 
 # Load .env
 load_dotenv(os.path.join(root_dir, ".env"))
@@ -371,10 +372,10 @@ def process_brand(brand_id: str, brand_tag: str, start_ymd: str, end_ymd: str, t
 
     conn = None
     try:
-        conn = mysql.connector.connect(
+        conn = connect_with_retry(lambda: mysql.connector.connect(
             host=db_host, user=db_user, password=db_pass, port=db_port, database=db_name,
             ssl_disabled=(db_host.lower() in ["localhost", "127.0.0.1"])
-        )
+        ))
         ensure_tables(conn)
         
         # Sync product handles

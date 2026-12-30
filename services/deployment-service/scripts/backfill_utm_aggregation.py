@@ -16,6 +16,7 @@ if root_dir not in sys.path:
 from shared.utils.encryption import decrypt
 from shared.utils.logger import get_logger
 from scripts.backfill_common import build_inclusive_date_range, get_onboarding_backfill_window
+from scripts.mysql_pool_checkout import connect_with_retry
 
 load_dotenv(os.path.join(root_dir, ".env"))
 
@@ -126,14 +127,14 @@ class DBManager:
 
     def connect(self):
         try:
-            self.connection = mysql.connector.connect(
+            self.connection = connect_with_retry(lambda: mysql.connector.connect(
                 host=self.host,
                 port=self.port,
                 user=self.user,
                 password=self.password,
                 database=self.database,
                 ssl_disabled=str(self.host).lower() in ["localhost", "127.0.0.1"],
-            )
+            ))
             return self.connection
         except Error as exc:
             logger.error(

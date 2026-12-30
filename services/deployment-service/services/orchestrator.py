@@ -1,4 +1,5 @@
 import os
+import time
 import json
 import ast
 from dataclasses import dataclass, field
@@ -107,6 +108,20 @@ def _num_retries() -> int:
     return max(0, value)
 
 
+def _retry_delay_s(attempt: int) -> float:
+    """Wait before retry number `attempt` (linear: base, 2*base, ...), base = STEP_RETRY_DELAY_S (default 5).
+
+    Without a pause, three retries land within a fraction of a second, so a brief database or
+    network blip fails the whole job.
+    """
+    raw = os.getenv("STEP_RETRY_DELAY_S", "5").strip()
+    try:
+        base = max(0.0, float(raw))
+    except ValueError:
+        base = 5.0
+    return base * attempt
+
+
 def _forced_failure_step() -> int:
     """TEST_MODE-only hook: ONBOARDING_FAIL_AFTER_STEP=N fails the job after step N."""
     if os.getenv("TEST_MODE", "false").strip().lower() != "true":
@@ -147,9 +162,15 @@ def _run_with_retries(
                 raise StepFailed(str(exc)) from None
 
         if attempt < attempts:
-            retry_msg = f"{log_prefix}Retrying {step_label} (next attempt {attempt + 1}/{attempts})"
+            delay = _retry_delay_s(attempt)
+            retry_msg = (
+                f"{log_prefix}Retrying {step_label} (next attempt {attempt + 1}/{attempts})"
+                + (f" in {delay:g}s" if delay else "")
+            )
             logger.info(retry_msg)
             _send_external_log(brand_id, brand_name, retry_msg)
+            if delay:
+                time.sleep(delay)
 
     return None
 

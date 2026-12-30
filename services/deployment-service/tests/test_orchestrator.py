@@ -50,6 +50,7 @@ def env(monkeypatch):
     monkeypatch.delenv("TEST_MODE", raising=False)
     monkeypatch.delenv("ONBOARDING_FAIL_AFTER_STEP", raising=False)
     monkeypatch.setenv("NUM_OF_RETRIES", "0")
+    monkeypatch.setenv("STEP_RETRY_DELAY_S", "0")  # no real sleeping in tests
 
     called = []
 
@@ -142,6 +143,19 @@ def test_successful_retry_does_not_report_an_alert(env):
     assert orch.run_pipeline(dict(JOB), alerts=dispatcher) is True
     assert provision.call_count == 2
     dispatcher.report.assert_not_called()
+
+
+def test_retries_wait_between_attempts(env):
+    env.monkeypatch.setenv("NUM_OF_RETRIES", "2")
+    env.monkeypatch.setenv("STEP_RETRY_DELAY_S", "3")
+    sleeps = []
+    env.monkeypatch.setattr(orch.time, "sleep", sleeps.append)
+    provision = Mock(side_effect=[False, False, True])
+    env.monkeypatch.setattr(orch, "process_clone_db", provision)
+
+    assert orch.run_pipeline(dict(JOB), alerts=Mock()) is True
+    assert provision.call_count == 3
+    assert sleeps == [3, 6]  # linear backoff: 3s then 6s
 
 
 def test_partial_rollback_marks_alert_as_needing_cleanup(env):

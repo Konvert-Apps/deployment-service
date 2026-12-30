@@ -64,6 +64,7 @@ def _is_int(value) -> bool:
 def _mysql_connect(database: Optional[str] = None):
     """Connect with the same privileged credentials clone_database uses for CREATE."""
     import mysql.connector
+    from scripts.mysql_pool_checkout import connect_with_retry
 
     kwargs = dict(
         host=os.getenv("MYSQL_ROOT_HOST") or os.getenv("DB_HOST", "localhost"),
@@ -74,7 +75,7 @@ def _mysql_connect(database: Optional[str] = None):
     )
     if database:
         kwargs["database"] = database
-    return mysql.connector.connect(**kwargs)
+    return connect_with_retry(lambda: mysql.connector.connect(**kwargs))
 
 
 def _tenant_filter(brand_id, db_name: str, brand_name: Optional[str], strict: bool) -> dict:

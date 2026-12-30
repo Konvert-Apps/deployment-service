@@ -11,6 +11,7 @@ This module has no heavy imports so it can be unit-tested on its own.
 """
 
 import logging
+import os
 import time
 
 import mysql.connector
@@ -22,8 +23,61 @@ logger = logging.getLogger(__name__)
 _STALE_ERRORS = (
     mysql.connector.errors.OperationalError,
     mysql.connector.errors.InterfaceError,
-    mysql.connector.errors.DatabaseError,
 )
+
+# Transient connect failures worth retrying (server/NLB briefly unreachable or dropping us).
+_TRANSIENT_CONNECT_ERRORS = _STALE_ERRORS + (ConnectionError, TimeoutError)
+
+
+def _int_env(name: str, default: int, minimum: int) -> int:
+    try:
+        return max(minimum, int(os.getenv(name, str(default)).strip()))
+    except ValueError:
+        return default
+
+
+def _float_env(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.getenv(name, str(default)).strip()))
+    except ValueError:
+        return default
+
+
+def connect_with_retry(connect, attempts=None, base_delay_s=None, sleep=time.sleep):
+    """Open a brand-new connection and make sure it is usable, retrying transient failures.
+
+    ``connect`` is a zero-argument callable returning a mysql.connector connection.
+    A connection that opens but is immediately unusable (the "MySQL Connection not
+    available" case) counts as a failure and is retried with exponential backoff
+    (base, 2*base, 4*base, ...). Bad credentials / unknown database are not retried.
+
+    Tunable via DB_CONNECT_ATTEMPTS (default 4) and DB_CONNECT_RETRY_DELAY_S (default 2).
+    """
+    attempts = attempts if attempts is not None else _int_env("DB_CONNECT_ATTEMPTS", 4, 1)
+    base = base_delay_s if base_delay_s is not None else _float_env("DB_CONNECT_RETRY_DELAY_S", 2.0)
+    last_err = None
+    for n in range(1, attempts + 1):
+        cnx = None
+        try:
+            cnx = connect()
+            if not cnx.is_connected():
+                raise mysql.connector.errors.OperationalError("MySQL Connection not available.")
+            return cnx
+        except _TRANSIENT_CONNECT_ERRORS as e:
+            last_err = e
+            if cnx is not None:
+                try:
+                    cnx.close()
+                except Exception:
+                    pass
+            if n == attempts:
+                break
+            delay = base * (2 ** (n - 1))
+            logger.warning(
+                "MySQL connect attempt %d/%d failed: %s; retrying in %.1fs", n, attempts, e, delay
+            )
+            sleep(delay)
+    raise last_err
 
 
 def _get_from_pool(pool, attempts: int, sleep_s: float):
